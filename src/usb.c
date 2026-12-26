@@ -409,7 +409,8 @@ static void get_serial_callback(struct libusb_transfer *transfer)
 
 	/* Finish setup now */
 	if(device_add(usbdev) < 0) {
-		usb_disconnect(usbdev);
+		// schedule device for cleanup, we can't usb_disconnect in a callback
+		usbdev->alive = 0;
 		return;
 	}
 
@@ -428,8 +429,8 @@ static void get_serial_callback(struct libusb_transfer *transfer)
 	if (rx_loops == NUM_RX_LOOPS) {
 		usbmuxd_log(LL_FATAL, "Failed to start any RX loop for device %d-%d",
 					usbdev->bus, usbdev->address);
-		device_remove(usbdev);
-		usb_disconnect(usbdev);
+		// schedule device for cleanup, we can't usb_disconnect in a callback
+		usbdev->alive = 0;
 		return;
 	} else if (rx_loops > 0) {
 		usbmuxd_log(LL_WARNING, "Failed to start all %d RX loops. Going on with %d loops. "
