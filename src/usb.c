@@ -971,6 +971,15 @@ static int usb_device_add(libusb_device* dev)
 	return 0;
 }
 
+/// @brief Check if a dropped device has to wait longer for the next attempt
+static int recovery_not_due(libusb_device *dev)
+{
+	uint8_t bus = libusb_get_bus_number(dev);
+	uint8_t address = libusb_get_device_address(dev);
+	struct usb_recovery *rec = find_recovery(bus, address);
+	return rec && rec->pending && rec->next_attempt > mstime64() && !find_device(bus, address);
+}
+
 /// @brief Update the recovery list after all devices in devs have been probed
 static void update_recoveries(libusb_device **devs, int cnt)
 {
@@ -1032,6 +1041,9 @@ int usb_discover(void)
 	// about as live, again
 	for(i=0; i<cnt; i++) {
 		libusb_device *dev = devs[i];
+		if (recovery_not_due(dev)) {
+			continue;
+		}
 		if (usb_device_add(dev) < 0) {
 			continue;
 		}
