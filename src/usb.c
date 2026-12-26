@@ -54,11 +54,22 @@
 // Apples usbmuxd, at least.
 #define NUM_RX_LOOPS 3
 
+// Delay before trying to set up a device again that was dropped because of a
+// transfer error, in milliseconds. Doubled for each further attempt.
+#define RECOVERY_DELAY_MIN 1000
+#define RECOVERY_DELAY_MAX 64000
+
+// A device that worked for this long after an attempt starts over with the
+// shortest delay when it fails again, in milliseconds
+#define RECOVERY_RESET_TIME 60000
+
 struct usb_device {
 	libusb_device_handle *handle;
 	uint8_t bus, address;
 	char serial[256];
 	int alive;
+	int gone; // reported as disconnected by libusb
+	int xfer_failed; // a transfer failed, although it wasn't cancelled
 	uint8_t interface, ep_in, ep_out;
 	struct collection rx_xfers;
 	struct collection tx_xfers;
@@ -77,7 +88,17 @@ struct mode_context {
 	unsigned int timeout;
 };
 
+// A device that was dropped because of a transfer error. As long as it stays on
+// the bus no hotplug event will report it again, so we have to look for it.
+struct usb_recovery {
+	uint8_t bus, address;
+	int pending; // waiting for the next attempt, which is due at next_attempt
+	unsigned int delay; // delay used for the most recent attempt
+	uint64_t next_attempt;
+};
+
 static struct collection device_list;
+static struct collection recovery_list;
 
 static struct timeval next_dev_poll_time;
 
@@ -140,10 +161,55 @@ static void usb_disconnect(struct usb_device *dev)
 	free(dev);
 }
 
+static struct usb_recovery* find_recovery(uint8_t bus, uint8_t address)
+{
+	FOREACH(struct usb_recovery *rec, &recovery_list) {
+		if(rec->bus == bus && rec->address == address) {
+			return rec;
+		}
+	} ENDFOREACH
+	return NULL;
+}
+
+static void cancel_recovery(struct usb_recovery *rec)
+{
+	collection_remove(&recovery_list, rec);
+	free(rec);
+}
+
+static void schedule_recovery(uint8_t bus, uint8_t address)
+{
+	uint64_t now = mstime64();
+	struct usb_recovery *rec = find_recovery(bus, address);
+	if(!rec) {
+		rec = calloc(1, sizeof(struct usb_recovery));
+		if(!rec) {
+			usbmuxd_log(LL_ERROR, "Failed to allocate recovery data for device %d-%d", bus, address);
+			return;
+		}
+		rec->bus = bus;
+		rec->address = address;
+		collection_add(&recovery_list, rec);
+	}
+	if(rec->delay == 0 || now > rec->next_attempt + RECOVERY_RESET_TIME) {
+		rec->delay = RECOVERY_DELAY_MIN;
+	} else if(rec->delay < RECOVERY_DELAY_MAX) {
+		rec->delay *= 2;
+	}
+	rec->next_attempt = now + rec->delay;
+	rec->pending = 1;
+	usbmuxd_log(LL_NOTICE, "Trying to set up device %d-%d again in %u ms", bus, address, rec->delay);
+}
+
 static void reap_dead_devices(void) {
 	FOREACH(struct usb_device *usbdev, &device_list) {
 		if(!usbdev->alive) {
 			device_remove(usbdev);
+			// This has to precede usb_disconnect(), which handles events and
+			// thus might learn that the device is gone
+			if(!usbdev->gone && (usbdev->xfer_failed || find_recovery(usbdev->bus, usbdev->address))) {
+				schedule_recovery(usbdev->bus, usbdev->address);
+			}
 			usb_disconnect(usbdev);
 		}
 	} ENDFOREACH
@@ -184,6 +250,8 @@ static void tx_callback(struct libusb_transfer *xfer)
 		}
 		// we can't usb_disconnect here due to a deadlock, so instead mark it as dead and reap it after processing events
 		// we'll do device_remove there too
+		if(xfer->status != LIBUSB_TRANSFER_CANCELLED)
+			dev->xfer_failed = 1;
 		dev->alive = 0;
 	}
 	if(xfer->buffer)
@@ -263,6 +331,9 @@ static void rx_callback(struct libusb_transfer *xfer)
 		}
 	}
 
+	if(xfer->status != LIBUSB_TRANSFER_CANCELLED)
+		dev->xfer_failed = 1;
+
 	free(xfer->buffer);
 	collection_remove(&dev->rx_xfers, xfer);
 	libusb_free_transfer(xfer);
@@ -338,7 +409,8 @@ static void get_serial_callback(struct libusb_transfer *transfer)
 
 	/* Finish setup now */
 	if(device_add(usbdev) < 0) {
-		usb_disconnect(usbdev);
+		// schedule device for cleanup, we can't usb_disconnect in a callback
+		usbdev->alive = 0;
 		return;
 	}
 
@@ -357,8 +429,8 @@ static void get_serial_callback(struct libusb_transfer *transfer)
 	if (rx_loops == NUM_RX_LOOPS) {
 		usbmuxd_log(LL_FATAL, "Failed to start any RX loop for device %d-%d",
 					usbdev->bus, usbdev->address);
-		device_remove(usbdev);
-		usb_disconnect(usbdev);
+		// schedule device for cleanup, we can't usb_disconnect in a callback
+		usbdev->alive = 0;
 		return;
 	} else if (rx_loops > 0) {
 		usbmuxd_log(LL_WARNING, "Failed to start all %d RX loops. Going on with %d loops. "
@@ -650,6 +722,17 @@ static void device_complete_initialization(struct mode_context *context, struct 
 		return;
 	}
 
+	if(find_recovery(bus, address)) {
+		// A stalled endpoint stays halted until the host clears it, not even
+		// closing and reopening the device does that
+		if((res = libusb_clear_halt(handle, usbdev->ep_in)) != 0) {
+			usbmuxd_log(LL_WARNING, "Could not clear halt of endpoint %02x for device %d-%d: %s", usbdev->ep_in, bus, address, libusb_error_name(res));
+		}
+		if((res = libusb_clear_halt(handle, usbdev->ep_out)) != 0) {
+			usbmuxd_log(LL_WARNING, "Could not clear halt of endpoint %02x for device %d-%d: %s", usbdev->ep_out, bus, address, libusb_error_name(res));
+		}
+	}
+
 	transfer = libusb_alloc_transfer(0);
 	if(!transfer) {
 		usbmuxd_log(LL_WARNING, "Failed to allocate transfer for device %d-%d: %s", bus, address, libusb_error_name(res));
@@ -761,6 +844,8 @@ static void get_mode_cb(struct libusb_transfer* transfer)
 	if(!dev->alive) {
 		usbmuxd_log(LL_INFO, "Device %d-%d is gone, aborting mode switch", context->bus, context->address);
 		free(context);
+		if(transfer->buffer)
+			free(transfer->buffer);
 		return;
 	}
 
@@ -769,6 +854,8 @@ static void get_mode_cb(struct libusb_transfer* transfer)
 			context->bus, context->address, transfer->status);
 		device_complete_initialization(context, transfer->dev_handle);
 		free(context);
+		if(transfer->buffer)
+			free(transfer->buffer);
 		return;
 	}
 
@@ -884,6 +971,37 @@ static int usb_device_add(libusb_device* dev)
 	return 0;
 }
 
+/// @brief Check if a dropped device has to wait longer for the next attempt
+static int recovery_not_due(libusb_device *dev)
+{
+	uint8_t bus = libusb_get_bus_number(dev);
+	uint8_t address = libusb_get_device_address(dev);
+	struct usb_recovery *rec = find_recovery(bus, address);
+	return rec && rec->pending && rec->next_attempt > mstime64() && !find_device(bus, address);
+}
+
+/// @brief Update the recovery list after all devices in devs have been probed
+static void update_recoveries(libusb_device **devs, int cnt)
+{
+	FOREACH(struct usb_recovery *rec, &recovery_list) {
+		int i, present = 0;
+		for(i = 0; i < cnt; i++) {
+			if(libusb_get_bus_number(devs[i]) == rec->bus && libusb_get_device_address(devs[i]) == rec->address) {
+				present = 1;
+				break;
+			}
+		}
+		if(!present) {
+			cancel_recovery(rec);
+		} else if(find_device(rec->bus, rec->address)) {
+			rec->pending = 0;
+		} else if(rec->pending && rec->next_attempt <= mstime64()) {
+			// could not even be opened
+			schedule_recovery(rec->bus, rec->address);
+		}
+	} ENDFOREACH
+}
+
 int usb_discover(void)
 {
 	int cnt, i;
@@ -903,6 +1021,9 @@ int usb_discover(void)
 			next_dev_poll_time.tv_usec += DEVICE_POLL_TIME * 1000;
 			next_dev_poll_time.tv_sec += next_dev_poll_time.tv_usec / 1000000;
 			next_dev_poll_time.tv_usec = next_dev_poll_time.tv_usec % 1000000;
+			FOREACH(struct usb_recovery *rec, &recovery_list) {
+				rec->next_attempt = mstime64() + DEVICE_POLL_TIME;
+			} ENDFOREACH
 			return 0;
 		}
 	}
@@ -920,6 +1041,9 @@ int usb_discover(void)
 	// about as live, again
 	for(i=0; i<cnt; i++) {
 		libusb_device *dev = devs[i];
+		if (recovery_not_due(dev)) {
+			continue;
+		}
 		if (usb_device_add(dev) < 0) {
 			continue;
 		}
@@ -928,6 +1052,8 @@ int usb_discover(void)
 
 	// Clean out any device we didn't mark back as live
 	reap_dead_devices();
+
+	update_recoveries(devs, cnt);
 
 	libusb_free_device_list(devs, 1);
 
@@ -995,12 +1121,29 @@ void usb_autodiscover(int enable)
 	device_hotplug = enable;
 }
 
+static int recovery_remain_ms(void)
+{
+	int msecs = 100000;
+	uint64_t now = mstime64();
+	FOREACH(struct usb_recovery *rec, &recovery_list) {
+		if(!rec->pending)
+			continue;
+		if(rec->next_attempt <= now)
+			return 0;
+		if(rec->next_attempt - now < (uint64_t)msecs)
+			msecs = (int)(rec->next_attempt - now);
+	} ENDFOREACH
+	return msecs;
+}
+
 static int dev_poll_remain_ms(void)
 {
 	int msecs;
 	struct timeval tv;
-	if(!device_polling)
-		return 100000; // devices will never be polled if this is > 0
+	if(!device_polling) {
+		// devices will never be polled if this is > 0
+		return recovery_remain_ms();
+	}
 	get_tick_count(&tv);
 	msecs = (next_dev_poll_time.tv_sec - tv.tv_sec) * 1000;
 	msecs += (next_dev_poll_time.tv_usec - tv.tv_usec) / 1000;
@@ -1094,9 +1237,14 @@ static int usb_hotplug_cb(libusb_context *ctx, libusb_device *device, libusb_hot
 	} else if (LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT == event) {
 		uint8_t bus = libusb_get_bus_number(device);
 		uint8_t address = libusb_get_device_address(device);
+		struct usb_recovery *rec = find_recovery(bus, address);
+		if(rec) {
+			cancel_recovery(rec);
+		}
 		FOREACH(struct usb_device *usbdev, &device_list) {
 			if(usbdev->bus == bus && usbdev->address == address) {
 				usbdev->alive = 0;
+				usbdev->gone = 1;
 				device_remove(usbdev);
 				break;
 			}
@@ -1130,6 +1278,7 @@ int usb_init(void)
 #endif
 
 	collection_init(&device_list);
+	collection_init(&recovery_list);
 
 #ifdef HAVE_LIBUSB_HOTPLUG_API
 	if (libusb_has_capability(LIBUSB_CAP_HAS_HOTPLUG)) {
@@ -1167,5 +1316,9 @@ void usb_shutdown(void)
 		usb_disconnect(usbdev);
 	} ENDFOREACH
 	collection_free(&device_list);
+	FOREACH(struct usb_recovery *rec, &recovery_list) {
+		cancel_recovery(rec);
+	} ENDFOREACH
+	collection_free(&recovery_list);
 	libusb_exit(NULL);
 }
