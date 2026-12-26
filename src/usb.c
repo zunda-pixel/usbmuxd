@@ -843,6 +843,8 @@ static void get_mode_cb(struct libusb_transfer* transfer)
 	if(!dev->alive) {
 		usbmuxd_log(LL_INFO, "Device %d-%d is gone, aborting mode switch", context->bus, context->address);
 		free(context);
+		if(transfer->buffer)
+			free(transfer->buffer);
 		return;
 	}
 
@@ -851,6 +853,8 @@ static void get_mode_cb(struct libusb_transfer* transfer)
 			context->bus, context->address, transfer->status);
 		device_complete_initialization(context, transfer->dev_handle);
 		free(context);
+		if(transfer->buffer)
+			free(transfer->buffer);
 		return;
 	}
 
